@@ -604,6 +604,15 @@
         "portable-build"
       ],
       "contract": "glibc Linux executables link the C++ and GCC runtimes statically and depend only on the system C library"
+    },
+    {
+      "id": "recursive-analysis-growth",
+      "target": "engine",
+      "patch": "patches/series/0068-recursive-analysis-growth.patch",
+      "requires": [
+        "intrafile-analysis-orchestration"
+      ],
+      "contract": "Signatures of recursive functions settle, field paths stay bounded while they do, and nested closures are analyzed once per distinct input within one budget"
     }
   ],
   "added_sources": [

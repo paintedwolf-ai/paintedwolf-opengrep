@@ -1,0 +1,15 @@
+rules:
+- id: recursive-flow
+  languages:
+  - scheme
+  message: Source data reaches the sink through a recursion
+  severity: ERROR
+  mode: taint
+  options:
+    taint_intrafile: true
+  pattern-sources:
+  - pattern: (source)
+  pattern-sinks:
+  - patterns:
+    - pattern: (sink $VALUE)
+    - focus-metavariable: $VALUE
