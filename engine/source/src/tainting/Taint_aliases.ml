@@ -22,7 +22,7 @@ module Edges = struct
   type t = { all : Edge_set.t; by_root : Edge_set.t IL.NameMap.t }
 
   let empty = { all = Edge_set.empty; by_root = IL.NameMap.empty }
-  let equal left right = Edge_set.equal left.all right.all
+  let equal left right = Common.phys_equal left.all right.all || Edge_set.equal left.all right.all
   let cardinal edges = Edge_set.cardinal edges.all
   let mem edge edges = Edge_set.mem edge edges.all
   let fold visit edges initial = Edge_set.fold visit edges.all initial
@@ -284,7 +284,9 @@ let exact_path (_, offsets) =
   not (List.exists (function Taint.Oany | Taint.Oslice _ -> true | _ -> false) offsets)
 
 let assignment state ~target ~source =
-  let state = close state in
+  (* Removing the links of a slot must not separate the paths it connected. *)
+  let linked edges = not (Edge_set.is_empty (Edges.at_root (fst target) edges)) in
+  let state = if linked state.must || linked state.may then close state else state in
   let limited = ref state.limited in
   let exact = exact_path target in
   let definite =
@@ -445,6 +447,8 @@ let copy_array_element ~before ~array ~change state ~target ~source =
    limited = !limited}
 
 let join left right =
+  if equal left right then left
+  else
   let left = close left and right = close right in
   let limited = ref (left.limited || right.limited) in
   let may =

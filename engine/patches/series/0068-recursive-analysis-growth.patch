@@ -1,0 +1,445 @@
+--- a/src/configuring/Limits_semgrep.ml
++++ b/src/configuring/Limits_semgrep.ml
+@@ -82,6 +82,10 @@ let taint_MAX_TAINT_SET_SIZE = 25
+  * length 1 and are unaffected. *)
+ let taint_MAX_POLY_OFFSET = 4
+ 
++(** Bounds the length of the new offsets formed while functions that call each
++ * other are analyzed again. *)
++let taint_MAX_RECURSIVE_POLY_OFFSET = 2
++
+ (** Maximum depth for shape equality comparison to prevent infinite recursion
+  * in pathological patterns like obj[key] = [obj[key], item] that create
+  * unbounded recursive structures. When both shapes exceed this depth, we
+--- a/src/engine/Match_tainting_mode.ml
++++ b/src/engine/Match_tainting_mode.ml
+@@ -367,6 +367,7 @@ let check_rule per_file_formula_cache (rule : R.taint_rule) match_hook
+          Running rule %s\n\
+          ===================="
+         (Rule_ID.to_string (fst rule.R.id)));
++  Taint_shape.reset_path_growth ();
+   let matches = ref [] in
+   let match_on =
+     (* TEMPORARY HACK to support both taint_match_on (DEPRECATED) and
+@@ -798,6 +799,8 @@ let check_rule per_file_formula_cache (rule : R.taint_rule) match_hook
+             let signature_db_after_order =
+               Taint_model_types.without_call_limit_diagnostics (fun () ->
+                 Taint_signature_fixpoint.run ~graph:relevant_graph ~seed ~step initial_signature_db) in
++            Taint_shape.bound_path_growth
++              (Taint_signature_fixpoint.has_recursion relevant_graph);
+             List.iter (fun node ->
+               Option.iter (fun info ->
+                 ignore (run_check_fundef_if_needed info signature_db_after_order))
+--- a/src/tainting/Dataflow_tainting.ml
++++ b/src/tainting/Dataflow_tainting.ml
+@@ -91,6 +91,26 @@ type java_props_cache = (string * G.SId.t, IL.name) Hashtbl.t
+ 
+ let mk_empty_java_props_cache () = Hashtbl.create 30
+ 
++(* Everything a closure's contextual analysis depends on that can differ
++ * between two calls within one top-level function. *)
++type closure_input = {
++  rule : Taint_rule_inst.t;
++  active : IL.NameSet.t;
++  tracked : IL.NameSet.t;
++  bound_receiver : IL.lval option;
++  call_path : (IL.name * IL.exp IL.argument list) list;
++      (** The calls through which guards are rebound, innermost first. *)
++  incoming : Lval_env.t;
++  signatures : Shape_and_sig.signature_database option;
++}
++
++type closure_result = {
++  effects : Effects.t;
++  normal : Lval_env.t;
++  exceptional : Lval_env.t;
++  returned : S.shape option;
++}
++
+ type func = {
+   name : IL.name option;
+   sig_params : Signature.params;
+@@ -110,6 +130,12 @@ type func = {
+   lambda_bodies : IL.lambdas_cfgs;
+   active_lambdas : IL.NameSet.t;
+   callback_context_budget : int ref;
++  nested_call_budget : int ref;
++      (** Contextual analyses still allowed inside other closures. A function
++          with many call paths through its closures spends it; the remaining
++          nested calls use the closures' signatures. *)
++  closure_results : (closure_input * closure_result) list IL.NameMap.t ref;
++      (** Completed contextual analyses, per closure. *)
+   deferred_functions : IL.NameSet.t;
+   used_lambdas : IL.NameSet.t;
+       (** Set of lambda names that are *used* within the function. If a lambda
+@@ -129,6 +155,7 @@ type env = {
+   in_lambda : IL.name option;
+   receiver : IL.lval option;
+   rebind_guard : Effect_guard.t -> Effect_guard.t option;
++  call_path : (IL.name * IL.exp IL.argument list) list;
+   needed_vars : IL.NameSet.t;
+       (** Vars that we need to track in the current function/lambda under
+           analysis, other vars can be filtered out, see 'fixpoint_lambda' as
+@@ -156,6 +183,27 @@ type env = {
+       *)
+ }
+ 
++let equal_call (left, left_args) (right, right_args) =
++  let equal_argument left right =
++    match left, right with
++    | Unnamed left, Unnamed right | KeywordSpread left, KeywordSpread right ->
++        IL_helpers.equal_exp left right
++    | Named ((left_name, _), left), Named ((right_name, _), right) ->
++        String.equal left_name right_name && IL_helpers.equal_exp left right
++    | (Unnamed _ | Named _ | KeywordSpread _), _ -> false in
++  IL.equal_name left right && List.equal equal_argument left_args right_args
++
++let equal_closure_input left right =
++  let receiver value = { e = Fetch value; eorig = NoOrig } in
++  phys_equal left.rule right.rule
++  && Option.equal phys_equal left.signatures right.signatures
++  && IL.NameSet.equal left.active right.active
++  && IL.NameSet.equal left.tracked right.tracked
++  && Option.equal (fun left right -> IL_helpers.equal_exp (receiver left) (receiver right))
++       left.bound_receiver right.bound_receiver
++  && List.equal equal_call left.call_path right.call_path
++  && Lval_env.equal_input left.incoming right.incoming
++
+ (*****************************************************************************)
+ (* Hooks *)
+ (*****************************************************************************)
+@@ -2205,10 +2253,14 @@ let contextual_call_targets env callee =
+       | _ -> IL.NameSet.empty)
+   | _ -> IL.NameSet.empty
+ 
++let nested_call_limit = 1024
++
+ let contextual_call_limited env name =
+   Taint_lambda_call.supports env.taint_inst.lang
+   && (IL.NameSet.mem name env.func.active_lambdas
+-      || IL.NameSet.cardinal env.func.active_lambdas >= 16)
++      || IL.NameSet.cardinal env.func.active_lambdas >= 16
++      || (not (IL.NameSet.is_empty env.func.active_lambdas)
++          && !(env.func.nested_call_budget) <= 0))
+ 
+ let contextual_call_summary env callee args =
+   let closures = contextual_call_targets env callee in
+@@ -3404,7 +3456,12 @@ let effects_from_arg_updates_at_exit enter_env exit_env : Effect.t list =
+                         let lval =
+                           { lval with offset = lval.offset @ offset }
+                         in
+-                        let new_taints = Taints.diff exit_taints enter_taints in
++                        (* A field that was only read still has the taint it
++                         * entered with: no effect. *)
++                        let unchanged =
++                          Shape.fix_poly_taint_with_offset offset enter_taints in
++                        let new_taints =
++                          Taints.diff (Taints.diff exit_taints enter_taints) unchanged in
+                         (* TODO: Also report if taints are _cleaned_. *)
+                         if not (Taints.is_empty new_taints) then
+                           Some
+@@ -4430,7 +4487,8 @@ and specialize_python_closures env local_lambdas origin shape =
+               best_matches = lambda_best_matches env.taint_inst body;
+               used_lambdas = lambdas_used_in_cfg body;
+               deferred_functions = IL.NameSet.empty;
+-              active_lambdas = IL.NameSet.add name env.func.active_lambdas} in
++              active_lambdas = IL.NameSet.add name env.func.active_lambdas;
++              closure_results = ref IL.NameMap.empty} in
+             let deferred = {env.taint_inst with handle_effects = (fun _ effects -> effects)} in
+             let effects, _ = fixpoint_aux deferred func ~enter_lval_env:incoming ~in_lambda:(Some name)
+               ?signature_db:env.signature_db ?builtin_signature_db:env.builtin_signature_db ?call_graph:env.call_graph body in
+@@ -4509,7 +4567,8 @@ and bind_direct_lambda env lambda_name lambda_cfg call =
+             let cfg, lambdas = CFG_build.cfg_of_stmts defaults in
+             let body = IL.{ params = lambda_cfg.params; cfg; lambdas } in
+             let effects, mapping = fixpoint_aux env.taint_inst env.func ~needed_vars
+-              ~rebind_guard ~enter_lval_env:current ~in_lambda:(Some lambda_name)
++              ~rebind_guard ~call_path:((lambda_name, call.args) :: env.call_path)
++              ~enter_lval_env:current ~in_lambda:(Some lambda_name)
+               ?signature_db:env.signature_db ?builtin_signature_db:env.builtin_signature_db
+               ?call_graph:env.call_graph body in
+             (effects, Taint_completion.normal_env cfg mapping)
+@@ -4688,7 +4747,7 @@ and do_lambdas ~node_index ~entry_env env (lambdas : IL.lambdas_cfgs) node =
+   let effects_lambdas, out_envs_lambdas, return_shapes =
+     lambdas_to_analyze
+     |> List_.map (fun (lambda_name, lambda_cfg) ->
+-           let binding_effects, rebind_guard, inputs =
++           let binding_effects, rebind_guard, call_path, inputs =
+              match direct_call lambda_name lambda_cfg with
+              | Taint_lambda_call.Call call ->
+                  let contexts = match node.F.n with
+@@ -4706,9 +4765,9 @@ and do_lambdas ~node_index ~entry_env env (lambdas : IL.lambdas_cfgs) node =
+                    Sig_inst.instantiate_call_guard ~lang:env.taint_inst.lang
+                      ~outer_params:env.func.il_params ~params:lambda_cfg.params ~args:call.args guard
+                    |> fun guard -> Option.bind guard env.rebind_guard in
+-                 (Effects.union_list effects, rebind_guard, inputs)
++                 (Effects.union_list effects, rebind_guard, (lambda_name, call.args) :: env.call_path, inputs)
+              | _ ->
+-                 (Effects.empty, (fun guard -> Some guard),
++                 (Effects.empty, (fun guard -> Some guard), [],
+                   mk_lambda_in_env env lambda_cfg
+                   |> Taint_callback_models.seed env.taint_inst.lang lambda_name
+                        lambda_cfg.params callback_inputs |> List.map (fun input -> (input, None)))
+@@ -4734,7 +4793,7 @@ and do_lambdas ~node_index ~entry_env env (lambdas : IL.lambdas_cfgs) node =
+              let result = fixpoint_lambda env.taint_inst env.func needed_vars lambda_name
+                lambda_cfg lambda_in_env ?signature_db:env.signature_db
+                ?builtin_signature_db:env.builtin_signature_db
+-               ?call_graph:env.call_graph ~rebind_guard ~exceptional_out
++               ?call_graph:env.call_graph ~rebind_guard ~call_path ~exceptional_out
+                ?receiver:(match node.F.n with
+                  | NInstr {i = Call (_, {e = BoundCallTarget (_, {e = Fetch receiver; _}); _}, _); _} -> Some receiver
+                  | NInstr {i = Call (_, {e = Fetch ({rev_offset = _ :: rest; _} as method_); _}, _); _} -> Some {method_ with rev_offset = rest}
+@@ -4872,9 +4931,29 @@ and do_lambdas ~node_index ~entry_env env (lambdas : IL.lambdas_cfgs) node =
+   (effects, out_env)
+ 
+ and fixpoint_lambda taint_inst func needed_vars lambda_name lambda_cfg in_env
+-    ?signature_db ?builtin_signature_db ?call_graph ?rebind_guard ?receiver ?exceptional_out () : Effects.t * Lval_env.t * S.shape option
++    ?signature_db ?builtin_signature_db ?call_graph ?rebind_guard ?(call_path = []) ?receiver ?exceptional_out () : Effects.t * Lval_env.t * S.shape option
+     =
+   let needed_vars = IL.NameSet.union needed_vars (Taint_lambdas.captured_vars lambda_cfg) in
++  let input = {
++    rule = taint_inst; active = func.active_lambdas; tracked = needed_vars;
++    bound_receiver = receiver; call_path; incoming = in_env; signatures = signature_db } in
++  let known = IL.NameMap.find_opt lambda_name !(func.closure_results) ||| [] in
++  let result =
++    match List.find_opt (fun (prior, _) -> equal_closure_input prior input) known with
++    | Some (_, result) -> result
++    | None ->
++        if not (IL.NameSet.is_empty func.active_lambdas) then decr func.nested_call_budget;
++        let result = analyze_lambda taint_inst func needed_vars lambda_name lambda_cfg in_env
++          ?signature_db ?builtin_signature_db ?call_graph ?rebind_guard ~call_path ?receiver () in
++        func.closure_results := IL.NameMap.update lambda_name
++          (fun known -> Some ((input, result) :: (known ||| []))) !(func.closure_results);
++        result in
++  Option.iter (fun output -> output := result.exceptional) exceptional_out;
++  (result.effects, result.normal, result.returned)
++
++and analyze_lambda taint_inst func needed_vars lambda_name lambda_cfg in_env
++    ?signature_db ?builtin_signature_db ?call_graph ?rebind_guard ~call_path ?receiver () : closure_result
++    =
+   let func =
+     {
+       func with
+@@ -4888,13 +4967,13 @@ and fixpoint_lambda taint_inst func needed_vars lambda_name lambda_cfg in_env
+         (Lval_env.to_string in_env));
+   let return_shapes = ref None in
+   let effects, mapping =
+-    fixpoint_aux taint_inst func ~needed_vars ?rebind_guard ?receiver ~return_shapes ~enter_lval_env:in_env
++    fixpoint_aux taint_inst func ~needed_vars ?rebind_guard ~call_path ?receiver ~return_shapes ~enter_lval_env:in_env
+       ~in_lambda:(Some lambda_name) ~class_name:None ?signature_db
+       ?builtin_signature_db ?call_graph lambda_cfg
+   in
+   let retained env = Lval_env.filter_tainted (fun var ->
+     IL.NameSet.mem var needed_vars || Taint_model_types.is_shared_name var) env in
+-  Option.iter (fun output -> output := retained (Taint_completion.exceptional_env lambda_cfg.cfg mapping)) exceptional_out;
++  let exceptional = retained (Taint_completion.exceptional_env lambda_cfg.cfg mapping) in
+   let out_env = Taint_completion.normal_env lambda_cfg.cfg mapping in
+   let out_env' =
+     out_env
+@@ -4910,10 +4989,10 @@ and fixpoint_lambda taint_inst func needed_vars lambda_name lambda_cfg in_env
+         (Lval_env.to_string out_env)
+         (IL.NameSet.show needed_vars)
+         (Lval_env.to_string out_env'));
+-  (effects, out_env', !return_shapes)
++  { effects; normal = out_env'; exceptional; returned = !return_shapes }
+ 
+ and fixpoint_aux taint_inst func ?receiver ?return_shapes ?(needed_vars = IL.NameSet.empty)
+-    ?(rebind_guard = fun guard -> Some guard)
++    ?(rebind_guard = fun guard -> Some guard) ?(call_path = [])
+     ~enter_lval_env ~in_lambda ?class_name ?signature_db ?builtin_signature_db
+     ?call_graph fun_cfg =
+   let flow = fun_cfg.cfg in
+@@ -4932,6 +5011,7 @@ and fixpoint_aux taint_inst func ?receiver ?return_shapes ?(needed_vars = IL.Nam
+       in_lambda;
+       receiver;
+       rebind_guard;
++      call_path;
+       lval_env = enter_lval_env;
+       needed_vars;
+       effects_acc = ref Effects.empty;
+@@ -5140,6 +5220,8 @@ and (fixpoint :
+                        lambda_bodies;
+                        active_lambdas = IL.NameSet.singleton lambda_name;
+                        callback_context_budget = ref 256;
++                       nested_call_budget = ref nested_call_limit;
++                       closure_results = ref IL.NameMap.empty;
+                      }
+                    in
+                    let lambda_effects, _lambda_mapping =
+@@ -5226,6 +5308,8 @@ and (fixpoint :
+       lambda_bodies;
+       active_lambdas;
+       callback_context_budget = ref 256;
++      nested_call_budget = ref nested_call_limit;
++      closure_results = ref IL.NameMap.empty;
+     }
+   in
+   let effects, mapping =
+--- a/src/tainting/Shape_and_sig.ml
++++ b/src/tainting/Shape_and_sig.ml
+@@ -1283,9 +1283,12 @@ end = struct
+         if Effect.guards_equal fused existing then set
+         else add fused (remove existing set)
+ 
++  (* A function's effects are shared by every state its variable is part of, so
++   * most unions and comparisons are of one set with itself. *)
+   let union s1 s2 =
++    if phys_equal s1 s2 then s1
+     (* Fold the smaller set into the larger one. *)
+-    if cardinal s1 >= cardinal s2 then fold add s2 s1 else fold add s1 s2
++    else if cardinal s1 >= cardinal s2 then fold add s2 s1 else fold add s1 s2
+ 
+   let singleton value = add value empty
+   let of_list elts = List.fold_left (fun set e -> add e set) empty elts
+@@ -1306,7 +1309,8 @@ end = struct
+    * counterpart. [Effect.guards_equal] covers every guard-bearing payload,
+    * not just the effect-level guard. *)
+   let equal_with_guards s1 s2 =
+-    equal s1 s2
++    phys_equal s1 s2
++    || equal s1 s2
+     && List.for_all2 Effect.guards_equal (elements s1) (elements s2)
+ 
+   let show ?(truncate_guards = true) s =
+--- a/src/tainting/Sig_inst.ml
++++ b/src/tainting/Sig_inst.ml
+@@ -2020,7 +2020,9 @@ let rec instantiate_function_signature ~(lang : Lang.t)
+         if Taints.is_empty taints then []
+         else
+           [ ToLval
+-              { taints; var = dst_var; offset = dst_offset; guards = out_guards }
++              { taints; var = dst_var;
++                offset = Shape.bound_written_offset dst_offset;
++                guards = out_guards }
+           ]
+     | Effect.ToSinkInCall
+         {
+--- a/src/tainting/Taint_lval_env.ml
++++ b/src/tainting/Taint_lval_env.ml
+@@ -654,6 +654,15 @@ let equal
+   && IL.NameSet.equal reassigned1 reassigned2
+   && NameMap.equal Int.equal lengths1 lengths2
+ 
++(* [equal] leaves out the propagations still under way; a result may be reused
++ * only when those agree too. *)
++let equal_input left right =
++  let equal_lval left right =
++    IL_helpers.equal_exp { e = Fetch left; eorig = NoOrig } { e = Fetch right; eorig = NoOrig } in
++  equal left right
++  && VarMap.equal Taints.equal_with_guards left.taints_to_propagate right.taints_to_propagate
++  && VarMap.equal equal_lval left.pending_propagation_dests right.pending_propagation_dests
++
+ let equal_by_lval lang { tainted = tainted1; _ } { tainted = tainted2; _ } lval
+     =
+   match normalize_lval lang lval with
+--- a/src/tainting/Taint_lval_env.mli
++++ b/src/tainting/Taint_lval_env.mli
+@@ -148,6 +148,10 @@ val union : env -> env -> env
+ val union_list : ?default:env -> env list -> env
+ val equal : env -> env -> bool
+ 
++val equal_input : env -> env -> bool
++(** {!equal}, and the propagations still under way agree: an analysis that
++    starts from either environment gives the same result. *)
++
+ val equal_by_lval : Lang.t -> env -> env -> IL.lval -> bool
+ (** Check whether two environments assign the exact same taint to an l-value
+  * and each one of its extensions. *)
+--- a/src/tainting/Taint_shape.ml
++++ b/src/tainting/Taint_shape.ml
+@@ -100,6 +100,37 @@ let taints_and_shape_are_relevant taints shape =
+   (not (Taints.is_empty taints)) || shape_has_relevant_content shape
+ 
+ (* TODO: This should fix shapes too. *)
++module Lvals = Set.Make (struct
++  type t = T.lval
++  let compare = T.compare_lval
++end)
++
++(* Functions that call each other compose the field paths of a shared object in
++ * every order, round after round. The first analysis of each function forms its
++ * paths freely; once a recursive group is analyzed again, only those paths and
++ * short new ones are formed. *)
++type path_growth = { formed : Lvals.t; bounded : bool }
++
++let path_growth = Domain.DLS.new_key (fun () -> { formed = Lvals.empty; bounded = false })
++let reset_path_growth () = Domain.DLS.set path_growth { formed = Lvals.empty; bounded = false }
++
++let bound_path_growth bounded =
++  Domain.DLS.set path_growth { (Domain.DLS.get path_growth) with bounded }
++
++let bound_written_offset offset =
++  if (Domain.DLS.get path_growth).bounded then
++    List.filteri (fun index _ -> index < Limits_semgrep.taint_MAX_POLY_OFFSET) offset
++  else offset
++
++let may_form_path (lval : T.lval) =
++  let { formed; bounded } = Domain.DLS.get path_growth in
++  if List.compare_length_with lval.offset Limits_semgrep.taint_MAX_RECURSIVE_POLY_OFFSET <= 0
++  then true
++  else if bounded then Lvals.mem lval formed
++  else (
++    Domain.DLS.set path_growth { formed = Lvals.add lval formed; bounded };
++    true)
++
+ let fix_poly_taint_with_offset offset taints =
+   let type_of_offset o =
+     match o with
+@@ -133,6 +164,7 @@ let fix_poly_taint_with_offset offset taints =
+        *   type info and we used it to remove taint, e.g. if Boolean
+        *   and integer expressions didn't propagate taint. *)
+       List.length offset < Limits_semgrep.taint_MAX_POLY_OFFSET
++      && may_form_path extended_lval
+     then extended_lval
+     else (
+       Log.warn (fun m ->
+--- a/src/tainting/Taint_shape.mli
++++ b/src/tainting/Taint_shape.mli
+@@ -13,6 +13,19 @@ val fix_poly_taint_with_offset :
+ 
+     FEATURE(field-sensitivity) *)
+ 
++val reset_path_growth : unit -> unit
++(** Forget the formed offsets and lift the bound. Call before analyzing a file
++    with a rule. *)
++
++val bound_path_growth : bool -> unit
++(** While bounded, polymorphic taints get offsets longer than
++    [Limits_semgrep.taint_MAX_RECURSIVE_POLY_OFFSET] only if the same ones were
++    formed while unbounded. *)
++
++val bound_written_offset : Taint.offset list -> Taint.offset list
++(** The offset a called function writes to. While bounded, a write deeper than
++    [Limits_semgrep.taint_MAX_POLY_OFFSET] taints the whole value at that depth. *)
++
+ val tuple_like_obj : ?array:bool -> (Taint.taints * shape) list -> shape
+ (** Constructs a 0-indexed tuple-like 'obj' from a list of pairs, taints and
+     shape, * for each element in the tuple. *)
+--- a/src/tainting/Taint_signature_extractor.ml
++++ b/src/tainting/Taint_signature_extractor.ml
+@@ -243,6 +243,18 @@ let mk_param_assumptions ~(taint_inst : TRI.t) (params : IL.param list) :
+   in
+   env
+ 
++(* An inferred variable holds when any real source reaches the sink, whatever
++ * its name. Joining it again is redundant, and for recursive functions it would
++ * make every extraction a new signature. *)
++let rec requires_source = function
++  | Rule.PVariable _ -> true
++  | Rule.PAnd conditions -> List.exists requires_source conditions
++  | Rule.POr (_ :: _ as conditions) -> List.for_all requires_source conditions
++  | Rule.POr []
++  | Rule.PLabel _
++  | Rule.PBool _
++  | Rule.PNot _ -> false
++
+ let extract_signature (taint_inst : TRI.t) ?(in_env : Taint_lval_env.t option)
+     ?lambda_bodies
+     ?(name : IL.name option) ?(signature_db : signature_database option)
+@@ -300,6 +312,7 @@ let extract_signature (taint_inst : TRI.t) ?(in_env : Taint_lval_env.t option)
+                    | Rule.PBool true, p -> p
+                    | Rule.PLabel "__SOURCE__", p -> p
+                    | e, Rule.PBool true -> e
++                   | e, _ when requires_source e -> e
+                    | e, p -> Rule.PAnd [ e; p ]
+                  in
+                  let updated_sink_info =
