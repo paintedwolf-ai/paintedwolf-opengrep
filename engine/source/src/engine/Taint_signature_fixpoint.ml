@@ -91,23 +91,26 @@ let replace_signature node signature (database : S.signature_database) =
         database.signatures;
   }
 
+let is_recursive graph = function
+  | [ node ] -> G.mem_edge graph node node
+  | _ :: _ :: _ -> true
+  | [] -> false
+
+let has_recursion graph =
+  List.exists (is_recursive graph) (ordered_components graph)
+
 let run ~graph ~seed ~step initial =
   let components = ordered_components graph in
   List.fold_left
     (fun database component ->
-      let recursive =
-        match component with
-        | [ node ] -> G.mem_edge graph node node
-        | _ :: _ :: _ -> true
-        | _ -> false
-      in
-      if not recursive then
+      if not (is_recursive graph component) then
         List.fold_left (fun db node -> step node db) database component
       else
         let initial =
           List.fold_left (fun db node -> seed node db) database component
         in
         let rec converge rounds database =
+          Taint_shape.bound_path_growth (rounds > 1);
           let updated =
             List.fold_left (fun db node -> step node db) database component
           in
@@ -117,5 +120,7 @@ let run ~graph ~seed ~step initial =
             updated)
           else converge (rounds + 1) updated
         in
-        converge 1 initial)
+        let settled = converge 1 initial in
+        Taint_shape.bound_path_growth false;
+        settled)
     initial components

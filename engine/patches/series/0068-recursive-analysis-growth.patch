@@ -30,51 +30,6 @@
              List.iter (fun node ->
                Option.iter (fun info ->
                  ignore (run_check_fundef_if_needed info signature_db_after_order))
---- a/src/engine/Taint_signature_fixpoint.ml
-+++ b/src/engine/Taint_signature_fixpoint.ml
-@@ -91,23 +91,26 @@ let replace_signature node signature (database : S.signature_database) =
-         database.signatures;
-   }
- 
-+let is_recursive graph = function
-+  | [ node ] -> G.mem_edge graph node node
-+  | _ :: _ :: _ -> true
-+  | [] -> false
-+
-+let has_recursion graph =
-+  List.exists (is_recursive graph) (ordered_components graph)
-+
- let run ~graph ~seed ~step initial =
-   let components = ordered_components graph in
-   List.fold_left
-     (fun database component ->
--      let recursive =
--        match component with
--        | [ node ] -> G.mem_edge graph node node
--        | _ :: _ :: _ -> true
--        | _ -> false
--      in
--      if not recursive then
-+      if not (is_recursive graph component) then
-         List.fold_left (fun db node -> step node db) database component
-       else
-         let initial =
-           List.fold_left (fun db node -> seed node db) database component
-         in
-         let rec converge rounds database =
-+          Taint_shape.bound_path_growth (rounds > 1);
-           let updated =
-             List.fold_left (fun db node -> step node db) database component
-           in
-@@ -117,5 +120,7 @@ let run ~graph ~seed ~step initial =
-             updated)
-           else converge (rounds + 1) updated
-         in
--        converge 1 initial)
-+        let settled = converge 1 initial in
-+        Taint_shape.bound_path_growth false;
-+        settled)
-     initial components
 --- a/src/tainting/Dataflow_tainting.ml
 +++ b/src/tainting/Dataflow_tainting.ml
 @@ -91,6 +91,26 @@ type java_props_cache = (string * G.SId.t, IL.name) Hashtbl.t
@@ -358,37 +313,6 @@
            ]
      | Effect.ToSinkInCall
          {
---- a/src/tainting/Taint_aliases.ml
-+++ b/src/tainting/Taint_aliases.ml
-@@ -22,7 +22,7 @@ module Edges = struct
-   type t = { all : Edge_set.t; by_root : Edge_set.t IL.NameMap.t }
- 
-   let empty = { all = Edge_set.empty; by_root = IL.NameMap.empty }
--  let equal left right = Edge_set.equal left.all right.all
-+  let equal left right = Common.phys_equal left.all right.all || Edge_set.equal left.all right.all
-   let cardinal edges = Edge_set.cardinal edges.all
-   let mem edge edges = Edge_set.mem edge edges.all
-   let fold visit edges initial = Edge_set.fold visit edges.all initial
-@@ -284,7 +284,9 @@ let exact_path (_, offsets) =
-   not (List.exists (function Taint.Oany | Taint.Oslice _ -> true | _ -> false) offsets)
- 
- let assignment state ~target ~source =
--  let state = close state in
-+  (* Removing the links of a slot must not separate the paths it connected. *)
-+  let linked edges = not (Edge_set.is_empty (Edges.at_root (fst target) edges)) in
-+  let state = if linked state.must || linked state.may then close state else state in
-   let limited = ref state.limited in
-   let exact = exact_path target in
-   let definite =
-@@ -445,6 +447,8 @@ let copy_array_element ~before ~array ~change state ~target ~source =
-    limited = !limited}
- 
- let join left right =
-+  if equal left right then left
-+  else
-   let left = close left and right = close right in
-   let limited = ref (left.limited || right.limited) in
-   let may =
 --- a/src/tainting/Taint_lval_env.ml
 +++ b/src/tainting/Taint_lval_env.ml
 @@ -654,6 +654,15 @@ let equal
